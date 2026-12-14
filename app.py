@@ -4,11 +4,11 @@ import streamlit as st
 
 from fund_agent.core import AKShare, Ollama, metrics
 from fund_agent.learning import LearningStore, Strategy, parse_csv
-from fund_agent.workbench import ASSUMPTION, DEFAULT_FEE_PCT, RunConfig, Workbench, run_backtest
+from fund_agent.workbench import ASSUMPTION, DEFAULT_FEE_PCT, RunConfig, Workbench, run_backtest, backtest_evidence
 
 
 st.set_page_config(page_title="Fund Agent", layout="wide")
-st.title("Fund Agent · v0.3")
+st.title("Fund Agent · v0.4")
 store = Workbench("data/agent.sqlite3")
 llm = Ollama()
 page = st.sidebar.radio("功能", ["基金研究", "回测", "策略验证", "历史记录", "模型对话", "系统状态"])
@@ -123,6 +123,16 @@ elif page == "历史记录":
             st.write(f"{created} · 数据版本 {key}")
             st.json({"config": result["config"], "strategy": result["strategy"], "engine": result["engine"]})
             display_run(result)
+            evidence = backtest_evidence(result)
+            question = st.text_input("针对这次回测提问", "为什么与买入持有的收益不同？", key=f"question-{run}")
+            if st.button("分析这次回测") and question.strip():
+                try:
+                    st.markdown(store.ask_for_explanation(
+                        {"回测编号": run, "数据版本": key, "用户问题": question, "回测证据": evidence}, llm))
+                except Exception as error:
+                    st.error(str(error))
+            with st.expander("查看分析依据"):
+                st.json(evidence)
             if st.button("按原始设置复跑"):
                 snapshot = store.snapshots()[key]
                 replay = run_backtest(snapshot["rows"], RunConfig(**result["config"]), Strategy(**result["strategy"]))
