@@ -8,10 +8,10 @@ from fund_agent.workbench import ASSUMPTION, DEFAULT_FEE_PCT, RunConfig, Workben
 
 
 st.set_page_config(page_title="Fund Agent", layout="wide")
-st.title("Fund Agent · v0.4")
+st.title("Fund Agent · v0.5")
 store = Workbench("data/agent.sqlite3")
 llm = Ollama()
-page = st.sidebar.radio("功能", ["基金研究", "回测", "策略验证", "历史记录", "模型对话", "系统状态"])
+page = st.sidebar.radio("功能", ["基金研究", "同类评分", "回测", "策略验证", "历史记录", "模型对话", "系统状态"])
 
 
 def choose_snapshot():
@@ -87,6 +87,37 @@ if page == "基金研究":
             st.markdown(store.explain(job, evidence, llm))
         except Exception as error:
             st.error(f"解读失败，已保存研究指标。{error}")
+
+elif page == "同类评分":
+    from fund_agent.quality import BASE, compare_factors, read_panel, score_group
+
+    upload = st.file_uploader("导入同类基金截面 CSV", type=["csv"])
+    if upload is not None:
+        try:
+            rows = read_panel(upload.getvalue())
+            weights = {key: st.number_input(f"{label}权重", 0.0, 100.0, 25.0)
+                       for key, label in zip(BASE, ("成本", "跟踪误差", "最大回撤", "规模"))}
+            limits = {"drawdown": st.number_input("最大回撤上限（%）", 0.0, 100.0, 25.0) / 100,
+                      "cost": st.number_input("持有成本上限（%）", 0.0, 100.0, 3.0) / 100}
+            groups = sorted({(row["date"], row["peer"]) for row in rows}, reverse=True)
+            selected = st.selectbox("选择评分快照", groups, format_func=lambda item: f"{item[0]} · {item[1]}")
+            scores = score_group([row for row in rows if (row["date"], row["peer"]) == selected],
+                                 weights, limits)
+            st.json(scores)
+            if st.button("让 Qwen 解读评分并提出可检验假设"):
+                try:
+                    st.markdown(store.ask_for_explanation(
+                        {"任务": "解释给定评分，再提出一项可检验的因子假设及所需数据",
+                         "评分": scores[:10], "权重": weights, "风险上限": limits}, llm))
+                except Exception as error:
+                    st.error(str(error))
+            dates = sorted({row["date"] for row in rows})
+            boundary = st.date_input("留出期开始日期", dates[len(dates) // 2])
+            st.caption("使用同一组权重与风险上限，对比保留规模、改用规模增速和移除规模。")
+            if st.button("运行因子对照实验"):
+                st.json(compare_factors(rows, boundary, weights, limits))
+        except (ValueError, UnicodeError) as error:
+            st.error(str(error))
 
 elif page in ("回测", "策略验证"):
     key, snapshot = choose_snapshot()
