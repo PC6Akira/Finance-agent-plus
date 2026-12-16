@@ -1,219 +1,186 @@
-from datetime import date
+"""FastAPI entry point for the local Fund Agent workbench."""
+import os
+import random
+from datetime import date, timedelta
+from pathlib import Path
 
-import streamlit as st
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from fund_agent.core import AKShare, Ollama, metrics
+from fund_agent.core import AKShare, Ollama
 from fund_agent.learning import LearningStore, Strategy, parse_csv
-from fund_agent.workbench import ASSUMPTION, DEFAULT_FEE_PCT, RunConfig, Workbench, run_backtest, backtest_evidence
+from fund_agent.quality import BASE, compare_factors, read_panel, score_group
+from fund_agent.workbench import Workbench, RunConfig, backtest_evidence, run_backtest
 
-
-st.set_page_config(page_title="Fund Agent", layout="wide")
-st.title("Fund Agent · v0.5")
-store = Workbench("data/agent.sqlite3")
+ROOT = Path(__file__).parent
+app = FastAPI(title="Fund Agent", version="0.6")
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+store = Workbench(os.getenv("FUND_DB", ROOT / "data/agent.sqlite3"))
 llm = Ollama()
-page = st.sidebar.radio("功能", ["基金研究", "同类评分", "回测", "策略验证", "历史记录", "模型对话", "系统状态"])
 
 
-def choose_snapshot():
-    snapshots = store.snapshots()
-    if not snapshots:
-        st.info("请先在「基金研究」导入净值。")
-        st.stop()
-
-    def label(key):
-        item = snapshots[key]
-        return f"{item['code']} · {item['basis']} · {item['source']} · {key[:10]}"
-
-    key = st.selectbox("数据版本", list(snapshots), format_func=label)
-    return key, snapshots[key]
+@app.exception_handler(ValueError)
+async def invalid(_, error):
+    return JSONResponse({"detail": str(error)}, status_code=400)
 
 
-def configuration(snapshot, validation):
-    first, last = (date.fromisoformat(snapshot["rows"][i][0]) for i in (0, -1))
-    start = st.date_input("开始日期", first, min_value=first, max_value=last)
-    end = st.date_input("结束日期", last, min_value=first, max_value=last)
-    buy = st.number_input("申购费率（%）", 0.0, 99.99, DEFAULT_FEE_PCT, 0.01)
-    sell = st.number_input("赎回费率（%）", 0.0, 99.99, DEFAULT_FEE_PCT, 0.01)
-    capital = st.number_input("初始资金", min_value=0.01, value=10000.0)
-    if validation:
-        rows = snapshot["rows"]
-        default = date.fromisoformat(rows[max(0, len(rows) - max(20, len(rows) // 5))][0])
-        extra = st.date_input("最终评估开始日期", default, min_value=first, max_value=last)
-    else:
-        window = st.number_input("趋势窗口（条净值）", 5, 60, 20)
-        threshold = st.number_input("趋势阈值（%）", -10.0, 10.0, 0.0, 0.1)
-        extra = (window, threshold)
-    return lambda: RunConfig(start.isoformat(), end.isoformat(), buy, sell, capital), extra
+def external(call, message):
+    try:
+        return call()
+    except Exception as error:
+        raise HTTPException(502, message) from error
 
 
-def display_run(result):
-    st.caption(f"实际区间 {' 至 '.join(result['period'])} · {result['assumptions']}")
-    for key, label in (("trend", "趋势策略"), ("buy_hold", "买入持有")):
-        st.subheader(label)
-        st.dataframe([result[key]["summary"]], hide_index=True)
-        st.line_chart(result[key]["curve"], x="date", y="equity")
-        st.dataframe(result[key]["trades"], hide_index=True)
+def samples():
+    names = ["宽基成长指数", "科技创新指数", "红利低波指数", "消费精选指数", "医药健康指数"]
+    for i, name in enumerate(names):
+        rng = random.Random([18, 82, 321, 10, 214][i])
+        value = 1.05 + i * .14
+        rows = []
+        for offset in range(550):
+            day = date(2026, 12, 15) - timedelta(days=549-offset)
+            if day.weekday() < 5:
+                value *= 1 + rng.gauss(.00075, .009)
+                rows.append((day.isoformat(), round(value, 4)))
+        yield name, rows
 
 
-if page == "基金研究":
-    code = st.text_input("六位基金代码", max_chars=6).strip()
-    upload = st.file_uploader("导入 UTF-8 CSV（date,nav）", type=["csv"])
-    basis = st.radio("CSV 净值口径", ["单位净值", "复权净值"], horizontal=True)
-    st.caption("CSV 的基金代码与净值口径由导入者确认。")
-    import_csv = st.button("保存 CSV")
-    fetch = st.button("联网获取单位净值")
-    if import_csv or fetch:
-        try:
-            if import_csv:
-                if upload is None:
-                    raise ValueError("请选择 CSV")
-                key = store.add_snapshot(code, basis, f"CSV / {upload.name}", parse_csv(upload.getvalue()))
-            else:
-                key = store.add_snapshot(code, "单位净值", "AKShare / 东方财富", AKShare().fetch_rows(code))
-            st.success(f"已保存数据版本 {key[:10]}")
-        except Exception as error:
-            st.error(str(error))
+@app.get("/api/funds")
+def funds():
+    return [{"id": key, **item} for key, item in store.snapshots().items()]
 
-    key, snapshot = choose_snapshot()
-    st.json(metrics(snapshot["rows"]))
-    if snapshot["basis"] == "单位净值":
-        st.caption("单位净值变化可能受分红影响。")
-    if st.button("保存研究指标"):
-        store.evidence(key, snapshot)
-        st.success("研究指标已保存")
-    if st.button("保存指标并生成 Qwen 解读"):
-        job, evidence = store.evidence(key, snapshot)
-        try:
-            st.markdown(store.explain(job, evidence, llm))
-        except Exception as error:
-            st.error(f"解读失败，已保存研究指标。{error}")
 
-elif page == "同类评分":
-    from fund_agent.quality import BASE, compare_factors, read_panel, score_group
+@app.post("/api/examples")
+def examples():
+    return [store.add_snapshot(f"99000{i}", "单位净值",
+                               "模拟 · " + name, rows) for i, (name, rows) in enumerate(samples())]
 
-    upload = st.file_uploader("导入同类基金截面 CSV", type=["csv"])
-    if upload is not None:
-        try:
-            rows = read_panel(upload.getvalue())
-            weights = {key: st.number_input(f"{label}权重", 0.0, 100.0, 25.0)
-                       for key, label in zip(BASE, ("成本", "跟踪误差", "最大回撤", "规模"))}
-            limits = {"drawdown": st.number_input("最大回撤上限（%）", 0.0, 100.0, 25.0) / 100,
-                      "cost": st.number_input("持有成本上限（%）", 0.0, 100.0, 3.0) / 100}
-            groups = sorted({(row["date"], row["peer"]) for row in rows}, reverse=True)
-            selected = st.selectbox("选择评分快照", groups, format_func=lambda item: f"{item[0]} · {item[1]}")
-            scores = score_group([row for row in rows if (row["date"], row["peer"]) == selected],
-                                 weights, limits)
-            st.json(scores)
-            if st.button("让 Qwen 解读评分并提出可检验假设"):
-                try:
-                    st.markdown(store.ask_for_explanation(
-                        {"任务": "解释给定评分，再提出一项可检验的因子假设及所需数据",
-                         "评分": scores[:10], "权重": weights, "风险上限": limits}, llm))
-                except Exception as error:
-                    st.error(str(error))
-            dates = sorted({row["date"] for row in rows})
-            boundary = st.date_input("留出期开始日期", dates[len(dates) // 2])
-            st.caption("使用同一组权重与风险上限，对比保留规模、改用规模增速和移除规模。")
-            if st.button("运行因子对照实验"):
-                st.json(compare_factors(rows, boundary, weights, limits))
-        except (ValueError, UnicodeError) as error:
-            st.error(str(error))
 
-elif page in ("回测", "策略验证"):
-    key, snapshot = choose_snapshot()
-    validation = page == "策略验证"
-    st.caption(ASSUMPTION)
-    if snapshot["basis"] == "单位净值":
-        st.warning("单位净值可能受分红影响。模拟结果采用所选净值口径。")
-    if validation:
-        st.caption("每个训练窗口由 Python 搜索固定参数网格，按收益率减最大回撤选择，再在后续窗口评估。")
-    with st.form(f"configuration-{page}-{key}"):
-        make_config, extra = configuration(snapshot, validation)
-        submitted = st.form_submit_button("运行策略验证" if validation else "运行回测")
-    if submitted:
-        try:
-            config = make_config()
-            if validation:
-                st.json(store.evaluate(key, snapshot, config, extra.isoformat()))
-            else:
-                window, threshold = extra
-                result = run_backtest(snapshot["rows"], config, Strategy(window, threshold / 100))
-                run_id = store.save_run(key, result)
-                st.success(f"已保存回测 #{run_id}")
-                display_run(result)
-        except (ValueError, ArithmeticError) as error:
-            st.error(str(error))
+class ImportData(BaseModel):
+    code: str = Field(pattern=r"^[0-9]{6}$")
+    basis: str = "单位净值"
+    csv: str | None = None
+    filename: str = "data.csv"
 
-elif page == "历史记录":
-    tab = st.radio("记录类型", ["回测", "策略验证", "研究", "v0.2 策略学习"], horizontal=True)
-    if tab == "回测":
-        runs = {item[0]: item for item in store.runs()}
-        if runs:
-            run = st.selectbox("回测编号", list(runs))
-            _, created, key, result = runs[run]
-            st.write(f"{created} · 数据版本 {key}")
-            st.json({"config": result["config"], "strategy": result["strategy"], "engine": result["engine"]})
-            display_run(result)
-            evidence = backtest_evidence(result)
-            question = st.text_input("针对这次回测提问", "为什么与买入持有的收益不同？", key=f"question-{run}")
-            if st.button("分析这次回测") and question.strip():
-                try:
-                    st.markdown(store.ask_for_explanation(
-                        {"回测编号": run, "数据版本": key, "用户问题": question, "回测证据": evidence}, llm))
-                except Exception as error:
-                    st.error(str(error))
-            with st.expander("查看分析依据"):
-                st.json(evidence)
-            if st.button("按原始设置复跑"):
-                snapshot = store.snapshots()[key]
-                replay = run_backtest(snapshot["rows"], RunConfig(**result["config"]), Strategy(**result["strategy"]))
-                if replay == result:
-                    st.success("复跑结果与原记录一致")
-                else:
-                    st.warning("复跑结果与原记录存在差异")
-                    display_run(replay)
-        else:
-            st.info("暂无回测记录")
-    elif tab == "策略验证":
-        for run, key, result in store.evaluations():
-            with st.expander(f"验证 #{run} · {key[:10]}"):
-                st.json(result)
-                if st.button("解读验证结果", key=f"explain-validation-{run}"):
-                    try:
-                        st.markdown(store.ask_for_explanation(result, llm))
-                    except Exception as error:
-                        st.error(str(error))
-    elif tab == "研究":
-        for job, created, evidence, report in store.reports():
-            with st.expander(f"#{job} · {evidence['code']} · {created}"):
-                st.json(evidence)
-                if report:
-                    st.markdown(report)
-                if st.button("生成解读", key=f"retry-{job}"):
-                    try:
-                        st.markdown(store.explain(job, evidence, llm))
-                    except Exception as error:
-                        st.error(str(error))
-        for created, code, evidence, report in store.history():
-            with st.expander(f"旧版记录 · {created} · {code}"):
-                st.code(evidence, language="json")
-                st.markdown(report)
-    else:
-        code = st.text_input("旧版基金标识").strip()
-        if code:
-            for result in LearningStore(store.path).history(code):
-                with st.expander(result["created"]):
-                    st.json(result)
-elif page == "系统状态":
-    if st.button("检测 Ollama"):
-        try:
-            st.write("模型已安装" if llm.status() else "未找到 qwen3:4b")
-        except Exception as error:
-            st.error(str(error))
-else:
-    question = st.text_area("问题")
-    if st.button("发送") and question.strip():
-        try:
-            st.markdown(llm.chat([{"role": "user", "content": question}]))
-        except Exception as error:
-            st.error(str(error))
+
+@app.post("/api/import")
+def ingest(data: ImportData):
+    if data.csv is None:
+        rows = external(lambda: AKShare().fetch_rows(data.code), "获取失败，请检查基金代码、网络和 AKShare")
+        return store.add_snapshot(data.code, "单位净值", "东方财富", rows)
+    try:
+        rows = parse_csv(data.csv.encode())
+    except TypeError as error:
+        raise ValueError("请检查 CSV 是否缺少日期或净值") from error
+    return store.add_snapshot(data.code, data.basis, "CSV · " + data.filename, rows)
+
+
+def snapshot(key):
+    item = store.snapshots().get(key)
+    if not item:
+        raise HTTPException(404, "找不到数据版本")
+    return item
+
+
+@app.post("/api/reports/{key}")
+def save(key: str):
+    return store.evidence(key, snapshot(key))[0]
+
+
+@app.post("/api/retry/{job}")
+def retry(job: int):
+    for number, _, evidence, _ in store.reports():
+        if number == job:
+            return external(lambda: store.explain(job, evidence, llm), "指标已保存，请启动 Ollama 并安装 qwen3:4b 后重试")
+    raise HTTPException(404, "报告不存在")
+
+
+class Simulation(BaseModel):
+    key: str
+    start: date
+    end: date
+    capital: float = Field(gt=0)
+    buy_fee_pct: float
+    sell_fee_pct: float
+    window: int = 20
+    threshold: float = 0
+    holdout: date | None = None
+
+
+@app.post("/api/simulate")
+def simulate(data: Simulation):
+    item = snapshot(data.key)
+    config = RunConfig(str(data.start), str(data.end), data.buy_fee_pct, data.sell_fee_pct, data.capital)
+    if data.holdout:
+        return store.evaluate(data.key, item, config, str(data.holdout))
+    result = run_backtest(item["rows"], config, Strategy(data.window, data.threshold / 100))
+    store.save_run(data.key, result)
+    return result
+
+
+@app.get("/api/history")
+def history(code: str = ""):
+    return dict(runs=store.runs(), validation=store.evaluations(), reports=store.reports(),
+                legacy=store.history(), learning=LearningStore(store.path).history(code) if code else [])
+
+
+@app.post("/api/replay/{number}")
+def replay(number: int):
+    for run, _, key, result in store.runs():
+        if run == number:
+            return run_backtest(snapshot(key)["rows"], RunConfig(**result["config"]),
+                                Strategy(**result["strategy"])) == result
+    raise HTTPException(404, "回测不存在")
+
+
+class Panel(BaseModel):
+    csv: str
+    weights: dict[str, float]
+    limits: dict[str, float]
+    group: int = Field(default=0, ge=0)
+    boundary: date | None = None
+
+
+@app.post("/api/quality")
+def quality(data: Panel):
+    rows = read_panel(data.csv.encode())
+    if set(data.weights) != set(BASE) or set(data.limits) != {"cost", "drawdown"}:
+        raise ValueError("请检查评分参数")
+    groups = sorted({(r["date"], r["peer"]) for r in rows}, reverse=True)
+    if data.group >= len(groups):
+        raise ValueError("同类组不存在")
+    selected = [r for r in rows if (r["date"], r["peer"]) == groups[data.group]]
+    return dict(groups=groups, scores=score_group(selected, data.weights, data.limits),
+                experiment=compare_factors(rows, data.boundary, data.weights, data.limits)
+                if data.boundary else None)
+
+
+@app.get("/api/status")
+def status():
+    try:
+        return {"model": llm.status()}
+    except Exception:
+        return {"model": False}
+
+
+class Question(BaseModel):
+    question: str = Field(min_length=1)
+    evidence: dict | None = None
+
+
+@app.post("/api/chat")
+def chat(data: Question):
+    evidence = data.evidence
+    if evidence and "trend" in evidence and "buy_hold" in evidence:
+        evidence = backtest_evidence(evidence)
+    return external(lambda: store.ask_for_explanation(
+        {"问题": data.question, "依据": evidence}, llm) if evidence else
+        llm.chat([{"role": "user", "content": data.question}]), "无法连接本地 Qwen，请检查 Ollama 和模型安装状态")
+
+
+dist = ROOT / "frontend/dist"
+if dist.exists():
+    app.mount("/", StaticFiles(directory=dist, html=True))

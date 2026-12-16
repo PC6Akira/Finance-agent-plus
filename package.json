@@ -1,0 +1,20 @@
+{
+  "name": "fund-agent-ui",
+  "private": true,
+  "version": "0.6.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "lucide-react": "^0.577.0",
+    "recharts": "^3.7.0"
+  },
+  "devDependencies": {
+    "vite": "^7.3.0",
+    "prettier": "^3.7.0"
+  }
+}
